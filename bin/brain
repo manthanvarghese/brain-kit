@@ -1,0 +1,658 @@
+#!/usr/bin/env python3
+"""brain: CLI over a git repo of markdown pages (the source of truth) plus a
+disposable SQLite FTS5 index. Python stdlib only. See AGENTS.md in the repo root."""
+import argparse, difflib, fcntl, hashlib, json, os, re, sqlite3, subprocess, sys
+from datetime import date, timedelta
+from pathlib import Path
+
+# The store is the folder that holds this script (works wherever you clone it); BRAIN_HOME overrides.
+ROOT = Path(os.environ.get("BRAIN_HOME") or Path(__file__).resolve().parent.parent).resolve()
+DB = ROOT / ".brain" / "brain.db"
+REG = ROOT / ".brain" / "registry.json"
+INBOX = ROOT / "inbox"
+TYPE_DIR = {"decision": "decisions", "spec": "specs", "learning": "learnings",
+            "preference": "preferences", "concept": "concepts", "entity": "entities",
+            "source": "sources", "analysis": "analyses", "handover": "handovers", "project": ""}
+# types written straight into the store; everything else waits in inbox/ for review
+AUTO = {"learning", "handover", "source", "analysis"}
+REVIEW_DAYS = {"learning": 180, "spec": 90}
+SECRETS = [r"AKIA[0-9A-Z]{16}", r"sk-[A-Za-z0-9_\-]{20,}", r"gh[pousr]_[A-Za-z0-9]{30,}",
+           r"xai-[A-Za-z0-9]{20,}", r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+           r"(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*['\"]?[A-Za-z0-9_\-]{16,}"]
+FM_ORDER = ["id", "type", "title", "summary", "project", "tags", "status", "confidence",
+            "created", "updated", "review_by", "supersedes", "superseded_by", "sources",
+            "author", "links"]
+
+
+# ---------- frontmatter ----------
+def parse(text):
+    m = re.match(r"^---\n(.*?)\n---\n?(.*)$", text, re.S)
+    if not m:
+        return {}, text
+    fm, key = {}, None
+    for line in m.group(1).split("\n"):
+        if re.match(r"^\s+- ", line) and key is not None:
+            if not isinstance(fm[key], list):
+                fm[key] = []
+            fm[key].append(unq(line.strip()[2:].strip()))
+            continue
+        mm = re.match(r"^([A-Za-z_]+):\s*(.*)$", line)
+        if not mm:
+            continue
+        key, v = mm.group(1), re.sub(r"\s+#.*$", "", mm.group(2)).strip()
+        if v.startswith("["):
+            fm[key] = [unq(x.strip()) for x in v.strip("[]").split(",") if x.strip()]
+        elif v == "":
+            fm[key] = []
+        elif v in ("null", "~"):
+            fm[key] = None
+        else:
+            fm[key] = unq(v)
+    return fm, m.group(2)
+
+
+def unq(v):
+    if v.startswith('"') and v.endswith('"') and len(v) > 1:
+        try:
+            return json.loads(v)
+        except ValueError:
+            return v[1:-1]
+    return v.strip("'") if v.startswith("'") and v.endswith("'") and len(v) > 1 else v
+
+
+def q(v):
+    v = str(v)
+    return json.dumps(v, ensure_ascii=False) if (": " in v or v[:1] in "#&*!|>'\"%@`[{-?" or v != v.strip() or " #" in v) else v
+
+
+def dump(fm, body):
+    out = ["---"]
+    for k in [x for x in FM_ORDER if x in fm] + [x for x in fm if x not in FM_ORDER]:
+        v = fm[k]
+        if isinstance(v, list):
+            if not v:
+                out.append(f"{k}: []")
+            elif any("," in str(i) or "[" in str(i) for i in v):
+                out.append(f"{k}:")
+                out += [f"  - {q(i)}" for i in v]
+            else:
+                out.append(f"{k}: [{', '.join(str(i) for i in v)}]")
+        elif v is None:
+            out.append(f"{k}: null")
+        else:
+            out.append(f"{k}: {q(v)}")
+    return "\n".join(out) + "\n---\n" + body.lstrip("\n")
+
+
+def s(fm, k):
+    v = fm.get(k)
+    return "" if v is None or isinstance(v, list) else str(v)
+
+
+# ---------- store ----------
+def page_files():
+    for sub in ("global", "projects"):
+        for p in sorted((ROOT / sub).rglob("*.md")):
+            if p.name != "index.md":
+                yield p
+
+
+def pid(p):
+    parts = p.relative_to(ROOT).with_suffix("").parts
+    return "/".join(parts[1:] if parts[0] == "projects" else parts)
+
+
+def path_of(i):
+    return ROOT / ("" if i.startswith("global/") else "projects") / (i + ".md")
+
+
+def proj_of(i):
+    return "global" if i.startswith("global/") else i.split("/")[0]
+
+
+def connect():
+    DB.parent.mkdir(exist_ok=True)
+    con = sqlite3.connect(DB)
+    con.execute("create table if not exists pages(id text primary key, project, type, title, summary,"
+                " tags, status, confidence, updated, review_by, mtime real)")
+    con.execute("create virtual table if not exists fts using fts5(id unindexed, title, summary, tags, body,"
+                " tokenize='porter unicode61')")
+    return con
+
+
+def sync(con):
+    seen, changed = set(), False
+    known = dict(con.execute("select id, mtime from pages"))
+    for p in page_files():
+        i, mt = pid(p), p.stat().st_mtime
+        seen.add(i)
+        if known.get(i) == mt:
+            continue
+        fm, body = parse(p.read_text(errors="replace"))
+        tags = " ".join(fm.get("tags") or []) if isinstance(fm.get("tags"), list) else s(fm, "tags")
+        con.execute("insert or replace into pages values(?,?,?,?,?,?,?,?,?,?,?)",
+                    (i, proj_of(i), s(fm, "type"), s(fm, "title") or p.stem, s(fm, "summary"), tags,
+                     s(fm, "status") or "active", s(fm, "confidence"), s(fm, "updated"), s(fm, "review_by"), mt))
+        con.execute("delete from fts where id=?", (i,))
+        con.execute("insert into fts values(?,?,?,?,?)", (i, s(fm, "title") or p.stem, s(fm, "summary"), tags, body))
+        changed = True
+    for i in set(known) - seen:
+        con.execute("delete from pages where id=?", (i,))
+        con.execute("delete from fts where id=?", (i,))
+        changed = True
+    con.commit()
+    if changed or not (ROOT / "index.md").exists():
+        write_indexes(con)
+
+
+def write_indexes(con):
+    today = date.today().isoformat()
+    groups = {}
+    for r in con.execute("select id, type, summary, updated, confidence, status, review_by, project"
+                         " from pages order by updated desc, id"):
+        groups.setdefault(r[7], {}).setdefault(r[1], []).append(r)
+    for proj, types in groups.items():
+        d = ROOT / ("global" if proj == "global" else f"projects/{proj}")
+        out = [f"# {proj} (generated by `brain reindex`, do not edit)",
+               f"{sum(len(v) for v in types.values())} pages", ""]
+        for t in sorted(types):
+            out.append(f"## {t} ({len(types[t])})")
+            for r in types[t]:
+                flag = " !" if (r[6] and r[6] < today) or r[5] == "draft" else ""
+                sup = " (superseded)" if r[5] == "superseded" else ""
+                out.append(f"- [[{r[0].split('/')[-1]}]] {r[3] or ''} {(r[4] or '?')[0].upper()}{flag}{sup} - {r[2]}")
+            out.append("")
+        if d.exists():
+            (d / "index.md").write_text("\n".join(out))
+    root_out = ["# brain index (generated)", ""]
+    for proj, types in sorted(groups.items()):
+        root_out.append(f"- {proj}: {sum(len(v) for v in types.values())} pages ({', '.join(sorted(types))})")
+    (ROOT / "index.md").write_text("\n".join(root_out) + "\n")
+
+
+def db():
+    con = connect()
+    sync(con)
+    return con
+
+
+# ---------- git ----------
+def git(*a, check=True):
+    return subprocess.run(["git", "-C", str(ROOT)] + list(a), capture_output=True, text=True, check=check)
+
+
+def commit(msg):
+    agent = os.environ.get("BRAIN_AGENT", "unknown")
+    with open(ROOT / ".brain" / "lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        git("add", "-A")
+        if git("diff", "--cached", "--quiet", check=False).returncode == 0:
+            return
+        git("commit", "-q", "-m", msg, "-m", f"Agent: {agent}")
+    remote_sync(push=True)
+
+
+def remote_sync(push=False, timeout=6):
+    """Best-effort pull (and push) so every machine and bot sees the same store. Never fatal."""
+    if os.environ.get("BRAIN_NO_SYNC") or not git("remote", check=False).stdout.strip():
+        return
+    def run(*a):
+        try:
+            return subprocess.run(["git", "-C", str(ROOT)] + list(a), capture_output=True, text=True,
+                                  timeout=timeout, env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+        except subprocess.TimeoutExpired:
+            return None
+    r = run("pull", "-q", "--rebase", "--autostash")
+    if r is None or r.returncode != 0:
+        print("brain: could not sync with remote (working offline)", file=sys.stderr)
+        return
+    if push:
+        run("push", "-q")
+
+
+# ---------- routing ----------
+def registry():
+    return json.loads(REG.read_text()) if REG.exists() else {}
+
+
+def route(cwd):
+    reg, cwd = registry(), str(Path(cwd).resolve())
+    remotes = ""
+    r = subprocess.run(["git", "-C", cwd, "remote", "-v"], capture_output=True, text=True)
+    if r.returncode == 0:
+        remotes = r.stdout
+    best = None
+    for slug, e in reg.items():
+        if any(x and x in remotes for x in e.get("remotes", [])):
+            return slug
+        for p in e.get("paths", []):
+            p = str(Path(p).expanduser().resolve())
+            if cwd == p or cwd.startswith(p + "/"):
+                best = slug
+    return best
+
+
+# ---------- commands ----------
+def cmd_reindex(a):
+    DB.unlink(missing_ok=True)
+    con = connect()
+    sync(con)
+    print(f"indexed {con.execute('select count(*) from pages').fetchone()[0]} pages")
+
+
+def trim_lines(lines, budget):
+    out, used = [], 0
+    for l in lines:
+        if used + len(l) + 1 > budget:
+            out.append(f"... ({len(lines) - len(out)} more; use `brain list` or `brain search`)")
+            break
+        out.append(l)
+        used += len(l) + 1
+    return out
+
+
+def tldr(body):
+    m = re.search(r"##\s*TL;DR\s*\n(.*?)(?=\n##|\Z)", body, re.S)
+    return m.group(1).strip() if m else ""
+
+
+def cmd_context(a):
+    cwd = a.cwd or os.getcwd()
+    if a.hook and not sys.stdin.isatty():
+        try:
+            cwd = json.loads(sys.stdin.read() or "{}").get("cwd") or cwd
+        except ValueError:
+            pass
+    remote_sync()
+    con, slug = db(), (a.project or route(cwd))
+    budget = a.budget * 4
+    out = []
+    if slug:
+        out.append(f"# brain: project `{slug}` (shared knowledge base, source of truth across all LLMs)")
+        pp = path_of(f"{slug}/project")
+        if pp.exists():
+            fm, body = parse(pp.read_text())
+            out.append(s(fm, "summary"))
+            m = re.search(r"##\s*Start here\s*\n(.*?)(?=\n##|\Z)", body, re.S)
+            if m:
+                out.append("Start here: " + m.group(1).strip())
+        h = con.execute("select id, updated, summary from pages where project=? and type='handover'"
+                        " order by updated desc, id desc limit 1", (slug,)).fetchone()
+        if h:
+            fm, body = parse(path_of(h[0]).read_text())
+            out += ["", f"## Last handover [[{h[0]}]] ({h[1]})", tldr(body) or h[2]]
+        rows = con.execute("select id, type, updated, summary, review_by, status from pages where project=?"
+                           " and type not in ('project','handover') and status!='superseded'"
+                           " order by updated desc", (slug,)).fetchall()
+        today = date.today().isoformat()
+        lines = [f"- [[{r[0]}]] {r[1]} {r[2]}{' !' if r[4] and r[4] < today else ''} - {r[3]}" for r in rows]
+        out += ["", f"## Pages ({len(rows)}, newest first; `!` = needs review)"] + trim_lines(lines, budget // 2)
+    else:
+        out.append(f"# brain: no project registered for `{cwd}`. If this is a project, run "
+                   "`brain new-project <slug> --path <dir>`. Global knowledge below.")
+    prefs = con.execute("select id, title, summary from pages where project='global' and type='preference'"
+                        " order by updated desc limit 8").fetchall()
+    if prefs:
+        out += ["", "## Preferences (global)"] + [f"- {r[1]}: {r[2]}" for r in prefs]
+    n = len(list(INBOX.glob("*.md")))
+    if n:
+        out.append(f"\nInbox: {n} item(s) waiting for review (`brain review`).")
+    out.append("\nTools: `brain search \"q\" [--all]` | `brain get ID [--full]` | "
+               "`brain propose --type T --project P --title T --summary S < body` | write a `handover` before ending.")
+    print("\n".join(out)[:budget])
+
+
+def cmd_search(a):
+    con = db()
+    toks = re.findall(r"\w+", a.query)
+    if not toks:
+        return
+    m = " OR ".join(f'"{t}"' for t in toks)
+    sql = ("select p.id, p.type, p.updated, p.summary, p.status from fts join pages p on p.id=fts.id"
+           " where fts match ?")
+    args = [m]
+    proj = a.project or (None if a.all else route(os.getcwd()))
+    if proj:
+        sql += " and (p.project=? or p.project='global')"
+        args.append(proj)
+    if a.type:
+        sql += " and p.type=?"
+        args.append(a.type)
+    sql += " order by bm25(fts, 0, 5, 3, 2, 1) limit ?"
+    args.append(a.k)
+    rows = con.execute(sql, args).fetchall()
+    for r in rows:
+        print(f"{r[0]} | {r[1]} | {r[2]} | {r[3]}{' | ' + r[4] if r[4] != 'active' else ''}")
+    if not rows:
+        print("no matches" + ("" if a.all or not proj else f" in {proj}/global (try --all)"))
+
+
+def resolve(con, i):
+    i = i.removesuffix(".md")
+    if path_of(i).exists():
+        return i
+    hits = [r[0] for r in con.execute("select id from pages where id like ?", ("%" + i,))]
+    if proj := route(os.getcwd()):
+        mine = [h for h in hits if h.startswith(proj + "/")]
+        hits = mine or hits
+    if len(hits) == 1:
+        return hits[0]
+    sys.exit(f"{'ambiguous' if hits else 'no page'}: {i} {hits}")
+
+
+def cmd_get(a):
+    i = resolve(db(), a.id)
+    fm, body = parse(path_of(i).read_text())
+    if a.full:
+        print(path_of(i).read_text())
+    elif a.section:
+        m = re.search(rf"^##+\s*{re.escape(a.section)}[^\n]*\n(.*?)(?=^##+ |\Z)", body, re.S | re.M | re.I)
+        print(m.group(1).strip() if m else f"no section '{a.section}'")
+    else:
+        print(f"{i} | {s(fm, 'type')} | {s(fm, 'status')} | updated {s(fm, 'updated')}\n{s(fm, 'title')}\n"
+              f"{s(fm, 'summary')}\n{tldr(body)}\n(--full for the whole page, --section NAME for one part)")
+
+
+def cmd_list(a):
+    con, today = db(), date.today().isoformat()
+    sql, args = "select id, type, updated, summary, review_by, status from pages where 1=1", []
+    proj = a.project or (None if a.all else route(os.getcwd()))
+    if proj:
+        sql += " and project=?"
+        args.append(proj)
+    if a.type:
+        sql += " and type=?"
+        args.append(a.type)
+    if a.stale:
+        sql += " and review_by!='' and review_by<?"
+        args.append(today)
+    for r in con.execute(sql + " order by updated desc", args):
+        print(f"{r[0]} | {r[1]} | {r[2]} | {r[3]}")
+
+
+def slugify(t):
+    return re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", t.lower())).strip("-")[:60] or "untitled"
+
+
+def check_secrets(text):
+    return [p for p in SECRETS if re.search(p, text)]
+
+
+def dest_of(project, typ, slug):
+    base = ROOT / ("global" if project == "global" else f"projects/{project}")
+    if typ == "project":
+        return base / "project.md"
+    return base / TYPE_DIR[typ] / f"{slug}.md"
+
+
+def cmd_propose(a):
+    if a.type not in TYPE_DIR:
+        sys.exit(f"type must be one of {sorted(TYPE_DIR)}")
+    body = sys.stdin.read()
+    if hits := check_secrets(body + a.title + a.summary):
+        sys.exit(f"refused: looks like a secret ({hits[0]}). Remove it and retry.")
+    if len(a.summary) > 200:
+        sys.exit("summary must be one line under 200 characters")
+    project = a.project or route(os.getcwd()) or "global"
+    if project != "global" and not (ROOT / "projects" / project).exists():
+        sys.exit(f"unknown project '{project}'. Run `brain new-project {project}` first.")
+    con = db()
+    slug = slugify(a.title)
+    if a.type == "handover":
+        slug = f"{date.today().isoformat()}-{slug}"
+    dups = [r for r in con.execute("select id, title from pages where project=? and type=?", (project, a.type))
+            if difflib.SequenceMatcher(None, r[1].lower(), a.title.lower()).ratio() > 0.75]
+    today = date.today()
+    fm = {"id": "", "type": a.type, "title": a.title, "summary": a.summary, "project": project,
+          "tags": [t for t in (a.tags or "").split(",") if t], "status": "active", "confidence": a.confidence,
+          "created": today.isoformat(), "updated": today.isoformat()}
+    if a.type in REVIEW_DAYS:
+        fm["review_by"] = (today + timedelta(days=REVIEW_DAYS[a.type])).isoformat()
+    fm.update({"supersedes": [], "superseded_by": None, "sources": [x for x in (a.source or [])],
+               "author": os.environ.get("BRAIN_AGENT", "unknown")})
+    direct = a.type in AUTO and not dups and not a.inbox
+    dest = dest_of(project, a.type, slug) if direct else INBOX / f"{project}--{a.type}--{slug}.md"
+    if dest.exists() and not direct:
+        sys.exit(f"already waiting in inbox: {dest.name}")
+    if direct and dest.exists():
+        sys.exit(f"{pid(dest)} exists. Edit that page, or pick a new title.")
+    fm["id"] = pid(dest) if direct else f"{project}/{TYPE_DIR[a.type]}/{slug}"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(dump(fm, body))
+    commit(f"{'add' if direct else 'propose'} {a.type}: {a.title}")
+    print(f"{'written' if direct else 'queued for review in inbox/' + dest.name}: {fm['id']}")
+    for d in dups:
+        print(f"possible duplicate: {d[0]} ({d[1]}). Consider editing it instead of adding a new page.")
+
+
+def cmd_review(a):
+    items = sorted(INBOX.glob("*.md"))
+    if not a.action:
+        for p in items:
+            fm, body = parse(p.read_text())
+            print(f"{p.name}\n  {s(fm, 'type')} | {s(fm, 'title')}\n  {s(fm, 'summary')}")
+        print(f"{len(items)} pending. `brain review accept NAME|--all` / `reject NAME`")
+        return
+    sel = items if (a.all or a.name is None) else [INBOX / a.name]
+    for p in sel:
+        if not p.exists():
+            sys.exit(f"not in inbox: {p.name}")
+        if a.action == "reject":
+            p.unlink()
+            continue
+        fm, body = parse(p.read_text())
+        if s(fm, "type") == "project-suggestion":
+            ns = argparse.Namespace(slug=s(fm, "title"), path=None, remote=fm.get("remotes") or None,
+                                    summary=s(fm, "summary"))
+            cmd_new_project(ns)
+            p.unlink()
+            continue
+        dest = dest_of(s(fm, "project"), s(fm, "type"), p.stem.split("--")[-1])
+        if dest.exists():
+            print(f"skip {p.name}: {pid(dest)} already exists (merge by hand, then reject)")
+            continue
+        fm["id"] = pid(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(dump(fm, body))
+        p.unlink()
+        print(f"accepted -> {fm['id']}")
+    commit(f"review: {a.action} {a.name or ''}")
+
+
+def cmd_suggest_project(a):
+    slug = slugify(a.slug)
+    if (ROOT / "projects" / slug).exists() or slug == "global":
+        sys.exit(f"project '{slug}' already exists")
+    dest = INBOX / f"project-suggestion--{slug}.md"
+    if dest.exists():
+        sys.exit("already suggested; waiting for review")
+    fm = {"id": f"suggestion/{slug}", "type": "project-suggestion", "title": slug, "summary": a.summary,
+          "remotes": a.remote or [], "paths": [], "author": os.environ.get("BRAIN_AGENT", "unknown")}
+    dest.write_text(dump(fm, f"## Why a separate project\n{a.reason}\n"))
+    commit(f"suggest project: {slug}")
+    print(f"suggested project '{slug}'; waiting for the user to accept via `brain review accept {dest.name}`")
+
+
+def cmd_new_project(a):
+    d = ROOT / "projects" / a.slug
+    if a.slug == "global" or d.exists():
+        sys.exit("slug taken or reserved")
+    for sub in TYPE_DIR.values():
+        if sub:
+            (d / sub).mkdir(parents=True, exist_ok=True)
+    today = date.today().isoformat()
+    fm = {"id": f"{a.slug}/project", "type": "project", "title": a.slug,
+          "summary": a.summary or f"{a.slug}: add a one-line description", "project": a.slug,
+          "status": "active", "created": today, "updated": today, "author": os.environ.get("BRAIN_AGENT", "unknown")}
+    (d / "project.md").write_text(dump(fm, "# " + a.slug + "\n\n## Start here\nNothing yet.\n"))
+    reg = registry()
+    reg[a.slug] = {"remotes": a.remote or [], "paths": a.path or []}
+    REG.write_text(json.dumps(reg, indent=2) + "\n")
+    commit(f"new project: {a.slug}")
+    print(f"created projects/{a.slug}; registered {reg[a.slug]}")
+
+
+OLD_TYPES = {"source": "source", "entity": "entity", "concept": "concept", "analysis": "analysis",
+             "decision": "decision", "handover": "handover", "learning": "learning", "page": "spec",
+             "component": "spec", "brand": "spec", "content": "spec"}
+FOLDER_TYPES = {"sources": "source", "concepts": "concept", "entities": "entity", "analyses": "analysis"}
+
+
+def cmd_import_wiki(a):
+    src, slug = Path(a.path).expanduser().resolve(), a.project
+    if not (ROOT / "projects" / slug).exists():
+        sys.exit(f"run `brain new-project {slug}` first")
+    summaries = {}
+    idx = src / "index.md"
+    if idx.exists():
+        for l in idx.read_text().splitlines():
+            m = re.search(r"\[\[([^\]|]+)\]\][:\s\-–—]*(.*)", l)
+            if m and m.group(2).strip():
+                summaries[m.group(1).strip()] = m.group(2).strip()
+    n = 0
+    for p in sorted(src.rglob("*.md")):
+        if p.name in ("index.md", "log.md") or "/qa/" in str(p):
+            continue
+        fm, body = parse(p.read_text(errors="replace"))
+        rel = p.relative_to(src)
+        typ = OLD_TYPES.get(s(fm, "type")) or FOLDER_TYPES.get(rel.parts[0] if len(rel.parts) > 1 else "")
+        typ = typ or next((v for k, v in (("decision-", "decision"), ("concept-", "concept"), ("handover", "handover"))
+                           if p.stem.startswith(k)), "spec")
+        h1 = re.search(r"^#\s+(.+)$", body, re.M)
+        first = next((l.strip() for l in body.splitlines() if l.strip() and not l.startswith(("#", "-", "|", ">", "```"))), "")
+        summ = (summaries.get(p.stem) or first or p.stem)[:190]
+        mt = date.fromtimestamp(p.stat().st_mtime).isoformat()
+        extra = {k: v for k, v in fm.items() if k not in ("type", "title", "summary")}
+        new = {"id": "", "type": typ, "title": h1.group(1).strip() if h1 else p.stem, "summary": summ,
+               "project": slug, "tags": [], "status": "active", "confidence": "medium", "created": mt, "updated": mt}
+        if typ in REVIEW_DAYS:
+            new["review_by"] = (date.today() + timedelta(days=REVIEW_DAYS[typ])).isoformat()
+        new.update({"supersedes": [], "superseded_by": None, "sources": [f"repo:{a.origin or slug}:wiki/{rel}"],
+                    "author": "import-wiki"})
+        new.update({k: v for k, v in extra.items() if k not in new})
+        dest = dest_of(slug, typ, p.stem)
+        if dest.exists():
+            print(f"skip (exists): {dest.name}")
+            continue
+        new["id"] = f"{slug}/{TYPE_DIR[typ]}/{p.stem}"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(dump(new, body))
+        n += 1
+    commit(f"import wiki {src.name} -> {slug} ({n} pages)")
+    print(f"imported {n} pages into projects/{slug} (originals untouched)")
+
+
+def cmd_import_memory(a):
+    base = Path.home() / ".claude" / "projects"
+    n = 0
+    for p in sorted(base.glob("*/memory/*.md")):
+        if p.name == "MEMORY.md":
+            continue
+        fm, body = parse(p.read_text())
+        meta = s(fm, "type") or "project"
+        typ = {"user": "preference", "feedback": "preference", "reference": "entity"}.get(meta, "learning")
+        title = s(fm, "name") or p.stem
+        dest = INBOX / f"global--{typ}--{slugify(title)}.md"
+        new = {"id": f"global/{TYPE_DIR[typ]}/{slugify(title)}", "type": typ, "title": title,
+               "summary": s(fm, "description")[:190] or title, "project": "global", "tags": [], "status": "draft",
+               "confidence": "medium", "created": date.today().isoformat(), "updated": date.today().isoformat(),
+               "sources": [f"claude-memory:{p}"], "author": "import-memory"}
+        dest.write_text(dump(new, body))
+        n += 1
+    commit("import claude memory to inbox")
+    print(f"queued {n} claude memory file(s) in inbox/ (review them)")
+
+
+def cmd_lint(a):
+    con = db()
+    ids = {r[0] for r in con.execute("select id from pages")}
+    stems = {}
+    for i in ids:
+        stems.setdefault(i.split("/")[-1], []).append(i)
+    errs, warns, inbound = [], [], set()
+    today = date.today().isoformat()
+    for p in page_files():
+        i = pid(p)
+        text = p.read_text(errors="replace")
+        fm, body = parse(text)
+        for k in ("type", "title", "summary"):
+            if not s(fm, k):
+                errs.append(f"{i}: missing {k}")
+        if s(fm, "type") and s(fm, "type") not in TYPE_DIR:
+            errs.append(f"{i}: unknown type {s(fm, 'type')}")
+        if hits := check_secrets(text):
+            errs.append(f"{i}: possible secret ({hits[0]})")
+        if len(s(fm, "summary")) > 200:
+            warns.append(f"{i}: summary over 200 chars")
+        for l in re.findall(r"\[\[([^\]|#]+)", body):
+            l = l.strip()
+            tgt = l if l in ids else next(iter(stems.get(l.split("/")[-1], [])), None) if (
+                "/" not in l or any(x.endswith(l) for x in ids)) else None
+            if "/" in l:
+                tgt = next((x for x in ids if x.endswith(l)), tgt)
+            if not tgt:
+                warns.append(f"{i}: broken link [[{l}]]")
+            else:
+                inbound.add(tgt)
+        if s(fm, "review_by") and s(fm, "review_by") < today:
+            warns.append(f"{i}: review overdue ({s(fm, 'review_by')})")
+        if s(fm, "superseded_by") and s(fm, "superseded_by") not in ids:
+            warns.append(f"{i}: superseded_by target missing")
+    if not a.fast:
+        rows = con.execute("select id, project, type, title from pages").fetchall()
+        for x in range(len(rows)):
+            for y in range(x + 1, len(rows)):
+                if rows[x][1:3] == rows[y][1:3] and difflib.SequenceMatcher(
+                        None, rows[x][3].lower(), rows[y][3].lower()).ratio() > 0.85:
+                    warns.append(f"possible duplicate: {rows[x][0]} ~ {rows[y][0]}")
+    for e in errs:
+        print("FAIL:", e)
+    for w in warns[:60]:
+        print("warn:", w)
+    if len(warns) > 60:
+        print(f"warn: ... {len(warns) - 60} more")
+    print(f"{len(errs)} error(s), {len(warns)} warning(s)")
+    sys.exit(1 if errs else 0)
+
+
+def cmd_log(a):
+    print(git("log", "--pretty=%h %ad %s", "--date=short", f"-{a.n}").stdout)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="brain", description=__doc__)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    def add(name, fn, *args):
+        p = sp.add_parser(name)
+        for flags, kw in args:
+            p.add_argument(*flags, **kw)
+        p.set_defaults(fn=fn)
+    add("reindex", cmd_reindex)
+    add("context", cmd_context, (["--cwd"], {}), (["--project"], {}), (["--budget"], {"type": int, "default": 1500}),
+        (["--hook"], {"action": "store_true"}))
+    add("search", cmd_search, (["query"], {}), (["--project"], {}), (["--all"], {"action": "store_true"}),
+        (["--type"], {}), (["-k"], {"type": int, "default": 8}))
+    add("get", cmd_get, (["id"], {}), (["--full"], {"action": "store_true"}), (["--summary"], {"action": "store_true"}),
+        (["--section"], {}))
+    add("list", cmd_list, (["--project"], {}), (["--all"], {"action": "store_true"}), (["--type"], {}),
+        (["--stale"], {"action": "store_true"}))
+    add("propose", cmd_propose, (["--type"], {"required": True}), (["--title"], {"required": True}),
+        (["--summary"], {"required": True}), (["--project"], {}), (["--tags"], {}),
+        (["--confidence"], {"default": "medium"}), (["--source"], {"action": "append"}),
+        (["--inbox"], {"action": "store_true", "help": "force review even for auto types"}))
+    add("review", cmd_review, (["action"], {"nargs": "?", "choices": ["accept", "reject"]}), (["name"], {"nargs": "?"}),
+        (["--all"], {"action": "store_true"}))
+    add("new-project", cmd_new_project, (["slug"], {}), (["--path"], {"action": "append"}),
+        (["--remote"], {"action": "append"}), (["--summary"], {}))
+    add("suggest-project", cmd_suggest_project, (["slug"], {}), (["--summary"], {"required": True}),
+        (["--reason"], {"required": True}), (["--remote"], {"action": "append"}))
+    add("import-wiki", cmd_import_wiki, (["path"], {}), (["--project"], {"required": True}), (["--origin"], {}))
+    add("import-memory", cmd_import_memory)
+    add("lint", cmd_lint, (["--fast"], {"action": "store_true"}))
+    add("log", cmd_log, (["-n"], {"type": int, "default": 20}))
+    a = ap.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()
