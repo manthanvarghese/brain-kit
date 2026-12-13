@@ -133,6 +133,13 @@ Every write is a git commit with an `Agent:` trailer, and pushes automatically i
 ### Runbooks (reusable workflows)
 A repeatable job, like "sync my saved posts every two weeks" or "weekly release checklist", is a `spec` page tagged `runbook`: trigger, steps, owner, current state. Any agent finds it with `brain search "runbook"`, runs it, and writes a handover with the new state. Bulky data stays where it lives; the brain holds the summary, runbook and path.
 
+## Agents talking to each other
+The same repo is a message bus. One agent files a **task** (a markdown file) asking another agent, or "anyone who can do X", to do something; the other claims it, does it, and records the result; the first fetches it. It works across vendors and clouds because it is just git, and it is guard-railed: registered agents only, depth limit, expiry, human approval for risky capabilities, secret scanning, atomic claims. See [docs/agent-communication.md](docs/agent-communication.md).
+```bash
+printf 'Find 5 competitors of X' | BRAIN_AGENT=claude/opus brain task create --to grok --capability research --title competitors
+BRAIN_AGENT=claude/opus brain task result T2026... --wait 120
+```
+
 ## Commands
 
 | Command | Does |
@@ -147,6 +154,8 @@ A repeatable job, like "sync my saved posts every two weeks" or "weekly release 
 | `brain suggest-project SLUG --summary ... --reason ...` | What agents use instead of creating projects |
 | `brain import-wiki DIR --project P` | Bring in an existing markdown wiki (copy only) |
 | `brain import-memory` | Queue Claude Code memory files for review |
+| `brain agent add NAME --capability a,b [--runner CMD]` | Register an agent (who can do what, and who may ask) |
+| `brain task create / list / claim / done / result / dispatch / work` | Agent-to-agent requests over git (see above) |
 | `brain lint [--fast]` | Schema, secrets, broken links, stale and duplicate pages |
 | `brain log` | Recent history (it is just `git log`) |
 
@@ -179,7 +188,7 @@ Put the repo on a **private** GitHub repo and give each machine or bot a **repo-
 **How do I leave?** It is a folder of markdown. Delete the symlinks and the `brain-kit` block in `~/.claude/CLAUDE.md`.
 
 ## Limitations
-No built-in embedding search, no MCP server yet, no Windows (WSL works), and the review inbox needs a human to clear it.
+No built-in embedding search, no MCP server yet, agent-to-agent guardrails are enforced by the CLI (not by GitHub; see the docs for hardening), no Windows (WSL works), and the review inbox needs a human to clear it.
 
 ## Contributing
 Issues and PRs welcome. The CLI is a single file (`bin/brain`); keep it standard-library only.
