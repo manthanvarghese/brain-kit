@@ -16,10 +16,11 @@ Types: decision, spec, learning, preference, concept, entity, source, analysis, 
 ## How to work
 1. Session start: `brain context`. Some tools inject it automatically; if you do not see a `# brain:` block, run it yourself.
 2. Before assuming anything: `brain search "query"` (`--all` for other projects), then `brain get ID` (summary) and `brain get ID --full` only if needed.
-3. New decision, learning or preference: `brain propose --type T --title "..." --summary "..." < body.md`. Learnings, sources, analyses and handovers are written directly; decisions, preferences, specs, concepts and entities wait in `inbox/` for the human (`brain review`).
+3. New decision, learning or preference: `brain propose --type T --title "..." --summary "..." < body.md`. Learnings, sources, analyses and handovers are written directly; decisions, preferences, specs, concepts and entities wait in `inbox/` for the human (`brain review`). Only the human accepts them; agents never run `brain review accept` (the CLI refuses without a real terminal) and may only withdraw their own proposal with `brain review reject NAME`.
 4. If work belongs in a project that does not exist yet, do NOT create it. Run `brain suggest-project <slug> --summary "..." --reason "..." [--remote owner/repo]`; the human accepts it in `brain review`. Until then use `--project global` or the closest project.
 5. Before ending: propose a `handover` with a `## TL;DR` saying what was done and what to do next.
-6. Set `BRAIN_AGENT=<tool>/<model>` so commits record who wrote what.
+6. Set `BRAIN_AGENT=<tool>/<model>` so commits record who wrote what. Proposals record it as `author`; `brain review` shows it.
+7. Before any outward-facing or hard-to-reverse action (create a remote, push, publish, deploy, delete, make something public, spend money): run `brain check "<action>"` from the project folder. It prints the brain's decisions, specs and preferences plus the repo's own rule files (`CLAUDE.md`, `AGENTS.md`, `*decision*`) that mention it. Obey them. If anything conflicts or is unclear, stop and ask the human. Nothing found is not permission.
 
 ## Runbooks and routing
 - A repeatable workflow (for example a scheduled sync) is a `spec` page tagged `runbook`, with steps, owner, schedule and current state. Find them with `brain search "runbook" --type spec`. Run it, then propose a handover with the new state.
@@ -33,6 +34,8 @@ Types: decision, spec, learning, preference, concept, entity, source, analysis, 
 - Agents and policy are registered in `.brain/agents.json` (`brain agent list`). Details: `docs/agent-communication.md`.
 
 ## Rules
+- The inbox is the human's gate. Never accept, bulk-accept or work around it (no `BRAIN_HUMAN`, no fake terminal, no moving files out of `inbox/` by hand). Accepted pages carry `reviewed_by: human`; `brain lint` flags review-type pages without it.
+- Check before you assert: never state a fact about a repo or the brain ("the wiki is empty", "no remote") without looking first.
 - Never put secrets, tokens, or raw transcripts in the brain. `brain lint` blocks known secret patterns.
 - Never delete or silently overwrite a page. To change a decision, propose a new page and mark the old one `status: superseded` with `superseded_by`.
 - Edit an existing page rather than adding a near-duplicate.

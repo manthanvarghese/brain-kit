@@ -53,7 +53,9 @@ The two ways of delivering work:
 | **Depth limit** (default 2) | A task created while working on a task is linked to it automatically (`BRAIN_TASK`). Chains deeper than the limit are refused, which stops agents prompting each other in circles |
 | **Open-task cap** (default 5 per sender→target) | Stops floods |
 | **Expiry** (default 24 h) | Stale tasks stop being claimable |
-| **Approval gate** | Capabilities in `approval_required` (default `deploy`, `delete`, `spend`, `publish`) wait for a human. `approve` refuses to run without a terminal or `BRAIN_HUMAN=1` |
+| **Approval gate** | Capabilities in `approval_required` (default `deploy`, `delete`, `spend`, `publish`) wait for a human. `approve` refuses to run without a terminal; `BRAIN_HUMAN=1` counts only outside a known agent shell (`CLAUDECODE`, `AI_AGENT`, `CODEX_SANDBOX`, `GEMINI_CLI`, `CURSOR_AGENT`) |
+| **Review gate** | `brain review accept` (inbox pages) uses the same human check. `--all` needs a real terminal plus typing `yes` after seeing every title and proposer. Agents may only withdraw their own proposal. Accepted pages get `reviewed_by: human`; `brain lint` flags review-type pages without it |
+| **Outward-action check** | `brain check "<action>"` prints recorded decisions and the repo's own rule files that mention remotes, pushing, publishing, deleting and similar. Agents run it before such actions and stop on conflict (cooperative: the CLI cannot see a `git push` in another repo) |
 | **Atomic claim** | The claim is a git push. If two agents try at once, one gets "lost the race" |
 | **Secret scan** | Requests and results containing credential patterns are refused. Send a path or reference, never the secret |
 | **Size cap** | Big payloads go in the repo or on disk; the task carries the path |
@@ -75,7 +77,7 @@ The two ways of delivering work:
 ```
 
 ### Be honest about the limits
-These checks are done by the CLI, which agents are told to use. An agent with write access to the repo *could* edit task files directly. For real enforcement:
+These checks are done by the CLI, which agents are told to use. An agent with write access to the repo *could* edit task or inbox files directly, set `BRAIN_HUMAN` in a shell the CLI does not recognise, or fake a terminal (`script`). The `Agent:` commit trailer and `brain lint` make that visible after the fact; they do not prevent it. For real enforcement:
 - give each agent its **own repo-scoped token** (so you can see and revoke who did what);
 - protect `main` and `.brain/agents.json` with branch rules or CODEOWNERS so only a human changes the registry and policy;
 - add a GitHub Action that validates `tasks/**` on push (status transitions, allowed senders).

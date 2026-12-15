@@ -35,7 +35,7 @@ brain-kit gives you **one git repo of plain markdown** that every tool reads fro
 | Every LLM tool has its own silo | One repo all of them read and write |
 | Context windows fill up with old notes | Progressive disclosure: summary first, full page on demand |
 | A new session forgets yesterday | A `handover` page is written at the end and loaded at the start |
-| Agents pollute memory with wrong "facts" | Review inbox, duplicate detection, secret scanner, provenance on every page |
+| Agents pollute memory with wrong "facts" | Human-only review inbox, duplicate detection, secret scanner, provenance on every page |
 | "Where did we decide that?" | `brain search`, plus git history shows who wrote what and when |
 | Copying a wiki skill into every repo | One global skill and one session hook; repos stay clean |
 | Agents inventing new projects | `brain suggest-project`: they ask, you approve |
@@ -109,12 +109,13 @@ Types: `decision`, `spec`, `learning`, `preference`, `concept`, `entity`, `sourc
 About 1,500 tokens, never whole pages:
 ```
 # brain: project `my-app`
+Rules: before any outward-facing action run `brain check "<action>"` and obey it; never accept inbox items ...
 demo app
 ## Last handover  (what was done, what is next)
 ## Pages (newest first; `!` = needs review)
 - [[my-app/decisions/use-postgres]] decision 2026-01-15 - db choice
 ## Preferences (global)
-Inbox: 2 item(s) waiting for review.
+Inbox: 2 item(s) waiting for the human's review (proposed by claude/opus x2). Agents never accept them; tell the human.
 ```
 Then it runs `brain search` and `brain get` when it needs detail.
 
@@ -125,8 +126,9 @@ agent: brain propose --type decision ...
    |-- duplicate check (similar title in same project and type?)
    |-- learning / handover / source / analysis  -> written straight in
    `-- decision / preference / spec / concept / entity -> inbox/ for you
-you:   brain review            (list)
-       brain review accept NAME | --all | reject NAME
+you:   brain review            (list, with who proposed each item)
+       brain review accept NAME | reject NAME   (human only, in your own terminal)
+       brain review accept --all [--project P] [--author A]   (lists them, asks you to type yes)
 ```
 Every write is a git commit with an `Agent:` trailer, and pushes automatically if you have a remote.
 
@@ -149,7 +151,8 @@ BRAIN_AGENT=claude/opus brain task result T2026... --wait 120
 | `brain get ID [--full \| --section NAME]` | Summary by default; full page on request |
 | `brain list [--stale] [--type T]` | List pages, or ones overdue for review |
 | `brain propose --type T --title ... --summary ...` | Add knowledge (body on stdin) |
-| `brain review [accept\|reject NAME \| --all]` | Your inbox |
+| `brain review [accept\|reject NAME \| accept --all]` | Your inbox (accepting is human-only; agents can list and withdraw their own) |
+| `brain check "action" [--project P]` | Decisions and repo rules to obey before an outward-facing action (remote, push, publish, delete) |
 | `brain new-project SLUG --path DIR --remote owner/repo` | Register a project |
 | `brain suggest-project SLUG --summary ... --reason ...` | What agents use instead of creating projects |
 | `brain import-wiki DIR --project P` | Bring in an existing markdown wiki (copy only) |

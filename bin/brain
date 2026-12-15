@@ -18,6 +18,12 @@ TYPE_DIR = {"decision": "decisions", "spec": "specs", "learning": "learnings",
 # types written straight into the store; everything else waits in inbox/ for review
 AUTO = {"learning", "handover", "source", "analysis"}
 REVIEW_DAYS = {"learning": 180, "spec": 90}
+# env vars that mark an AI agent's shell; inside one, BRAIN_HUMAN is ignored (only a real terminal counts)
+AGENT_ENV = ("CLAUDECODE", "AI_AGENT", "CODEX_SANDBOX", "GEMINI_CLI", "CURSOR_AGENT")
+# words that mark outward-facing or hard-to-reverse actions; `brain check` looks for constraints on them
+OUTWARD = ["remote", "push", "publish", "deploy", "delete", "public", "private", "share", "upload",
+           "release", "spend", "github", "local"]
+STAMP_SINCE = "2026-12-16"  # review-class pages created from here on must carry a `reviewed` stamp
 SECRETS = [r"AKIA[0-9A-Z]{16}", r"sk-[A-Za-z0-9_\-]{20,}", r"gh[pousr]_[A-Za-z0-9]{30,}",
            r"xai-[A-Za-z0-9]{20,}", r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
            r"(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*['\"]?[A-Za-z0-9_\-]{16,}"]
@@ -301,11 +307,18 @@ def cmd_context(a):
         and s(fm, "from") != me()))] if os.environ.get("BRAIN_AGENT") else []
     if mine:
         out.append(f"\nTasks: {len(mine)} open task(s) addressed to you (`brain task list`, then `brain task claim ID`).")
-    n = len(list(INBOX.glob("*.md")))
-    if n:
-        out.append(f"\nInbox: {n} item(s) waiting for review (`brain review`).")
+    items = inbox_items()
+    if items:
+        by = {}
+        for _, fm, _ in items:
+            by[s(fm, "author") or "unknown"] = by.get(s(fm, "author") or "unknown", 0) + 1
+        out.append(f"\nInbox: {len(items)} item(s) waiting for the human's review (proposed by "
+                   f"{', '.join(f'{k} x{v}' for k, v in by.items())}). Agents never accept them; tell the human.")
     out.append("\nTools: `brain search \"q\" [--all]` | `brain get ID [--full]` | "
                "`brain propose --type T --project P --title T --summary S < body` | write a `handover` before ending.")
+    out.insert(1, "Rules: before any outward-facing or hard-to-reverse action (add a remote, push, publish, deploy, "
+               "delete, make public, spend) run `brain check \"<action>\"` and obey it; on conflict stop and ask the "
+               "human. Check a repo's state before stating facts about it. Never accept inbox items: only the human does.")
     print("\n".join(out)[:budget])
 
 
@@ -417,6 +430,8 @@ def cmd_propose(a):
         fm["review_by"] = (today + timedelta(days=REVIEW_DAYS[a.type])).isoformat()
     fm.update({"supersedes": [], "superseded_by": None, "sources": [x for x in (a.source or [])],
                "author": os.environ.get("BRAIN_AGENT", "unknown")})
+    if not os.environ.get("BRAIN_AGENT"):
+        print("note: set BRAIN_AGENT=<tool>/<model> so the proposer is recorded", file=sys.stderr)
     direct = a.type in AUTO and not dups and not a.inbox
     dest = dest_of(project, a.type, slug) if direct else INBOX / f"{project}--{a.type}--{slug}.md"
     if dest.exists() and not direct:
@@ -432,22 +447,76 @@ def cmd_propose(a):
         print(f"possible duplicate: {d[0]} ({d[1]}). Consider editing it instead of adding a new page.")
 
 
+def is_human():
+    """A person at a terminal, or BRAIN_HUMAN=1 outside a known agent shell. Agents get no TTY."""
+    if sys.stdin.isatty():
+        return True
+    return bool(os.environ.get("BRAIN_HUMAN")) and not any(os.environ.get(k) for k in AGENT_ENV)
+
+
+HUMAN_ONLY = ("{what} is human-only: the person runs it in their own terminal. Agents: tell the human what is "
+              "waiting and stop; never set BRAIN_HUMAN yourself.")
+
+
+def inbox_items(project=None, author=None):
+    out = []
+    for p in sorted(INBOX.glob("*.md")):
+        fm, body = parse(p.read_text(errors="replace"))
+        if (project and s(fm, "project") != project) or (author and not s(fm, "author").startswith(author)):
+            continue
+        out.append((p, fm, body))
+    return out
+
+
+def iline(p, fm):
+    return (f"{p.name}\n  {s(fm, 'type')} | {s(fm, 'title')} | proposed by {s(fm, 'author') or 'unknown'}"
+            f" {s(fm, 'created')}\n  {s(fm, 'summary')}")
+
+
 def cmd_review(a):
-    items = sorted(INBOX.glob("*.md"))
+    items = inbox_items(a.project, a.author)
     if not a.action:
-        for p in items:
-            fm, body = parse(p.read_text())
-            print(f"{p.name}\n  {s(fm, 'type')} | {s(fm, 'title')}\n  {s(fm, 'summary')}")
-        print(f"{len(items)} pending. `brain review accept NAME|--all` / `reject NAME`")
+        for p, fm, _ in items:
+            print(iline(p, fm))
+        print(f"{len(items)} pending. Human only, in a terminal: `brain review accept NAME` or "
+              "`brain review accept --all [--project P] [--author A]` (asks to confirm); `reject NAME`. "
+              "An agent may only reject (withdraw) its own proposal.")
         return
-    sel = items if (a.all or a.name is None) else [INBOX / a.name]
-    for p in sel:
+    if a.all:
+        if a.name:
+            sys.exit("give NAME or --all, not both")
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            sys.exit(HUMAN_ONLY.format(what="--all") + " BRAIN_HUMAN does not count here; accept by NAME instead.")
+        if not items:
+            sys.exit("nothing to review")
+        for p, fm, _ in items:
+            print(iline(p, fm))
+        try:
+            ans = input(f"{a.action} these {len(items)} item(s)? type yes: ")
+        except EOFError:
+            ans = ""
+        if ans.strip().lower() != "yes":
+            sys.exit("cancelled, nothing changed")
+        sel = items
+    else:
+        if not a.name:
+            sys.exit("name an inbox item (see `brain review`)")
+        p = INBOX / Path(a.name).name
+        p = p if p.exists() else p.with_name(p.name + ".md")
         if not p.exists():
-            sys.exit(f"not in inbox: {p.name}")
+            sys.exit(f"not in inbox: {a.name}")
+        fm, body = parse(p.read_text())
+        own = s(fm, "author") not in ("", "unknown") and s(fm, "author") == os.environ.get("BRAIN_AGENT")
+        if not is_human() and not (a.action == "reject" and own):
+            sys.exit(HUMAN_ONLY.format(what=f"review {a.action}"))
+        sel = [(p, fm, body)]
+    done = []
+    for p, fm, body in sel:
+        done.append(p.name)
         if a.action == "reject":
             p.unlink()
+            print(f"rejected {p.name}")
             continue
-        fm, body = parse(p.read_text())
         if s(fm, "type") == "project-suggestion":
             ns = argparse.Namespace(slug=s(fm, "title"), path=None, remote=fm.get("remotes") or None,
                                     summary=s(fm, "summary"))
@@ -459,11 +528,46 @@ def cmd_review(a):
             print(f"skip {p.name}: {pid(dest)} already exists (merge by hand, then reject)")
             continue
         fm["id"] = pid(dest)
+        fm["reviewed"], fm["reviewed_by"] = date.today().isoformat(), "human"
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(dump(fm, body))
         p.unlink()
-        print(f"accepted -> {fm['id']}")
-    commit(f"review: {a.action} {a.name or ''}")
+        print(f"accepted -> {fm['id']} (proposed by {s(fm, 'author') or 'unknown'})")
+    commit(f"review: {a.action} {', '.join(done)}")
+
+
+def cmd_check(a):
+    """Print recorded constraints (brain pages + the repo's own rule files) before an outward-facing action."""
+    con, cwd = db(), a.cwd or os.getcwd()
+    proj = a.project or route(cwd)
+    stop = {"the", "and", "for", "with", "this", "that", "into", "from", "create", "make", "add", "new"}
+    keys = sorted({w.lower() for w in re.findall(r"[A-Za-z]{3,}", a.action)} - stop | set(OUTWARD))
+    sql = ("select p.id, p.type, p.summary from fts join pages p on p.id=fts.id where fts match ?"
+           " and p.type in ('decision','spec','preference','learning','project') and p.status!='superseded'")
+    args = [" OR ".join(f'"{k}"' for k in keys)]
+    if proj:
+        sql += " and (p.project=? or p.project='global')"
+        args.append(proj)
+    rows = con.execute(sql + " order by bm25(fts, 0, 5, 3, 2, 1) limit ?", args + [a.k]).fetchall()
+    rx = re.compile(r"\b(" + "|".join(map(re.escape, keys)) + r")", re.I)
+    print(f"brain check: {a.action!r} | project: {proj or 'none registered (searched every project)'}")
+    found = 0
+    for r in rows:
+        _, body = parse(path_of(r[0]).read_text(errors="replace"))
+        hits = [l.strip()[:200] for l in body.splitlines() if rx.search(l)][:3]
+        print(f"\n[[{r[0]}]] {r[1]} - {r[2]}" + "".join(f"\n    > {h}" for h in hits))
+        found += 1
+    top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if top.returncode == 0 and Path(top.stdout.strip()).resolve() != ROOT:
+        g = subprocess.run(["git", "-C", top.stdout.strip(), "grep", "-n", "-i", "-E", rx.pattern.replace(r"\b", ""),
+                            "--", "CLAUDE.md", "AGENTS.md", "*decision*", "*adr*"], capture_output=True, text=True)
+        lines = g.stdout.splitlines()[:15]
+        if lines:
+            print(f"\nRepo rules ({top.stdout.strip()}):\n" + "\n".join(f"    {l[:220]}" for l in lines))
+            found += len(lines)
+    print(f"\n{'READ the pages above (`brain get ID --full`). ' if found else 'No recorded constraint found. '}"
+          "If any decision limits or forbids this action, do NOT do it: stop and ask the human. "
+          "Nothing found is not permission: if unsure, ask.")
 
 
 def cmd_suggest_project(a):
@@ -605,6 +709,11 @@ def cmd_lint(a):
             warns.append(f"{i}: review overdue ({s(fm, 'review_by')})")
         if s(fm, "superseded_by") and s(fm, "superseded_by") not in ids:
             warns.append(f"{i}: superseded_by target missing")
+        if s(fm, "type") in TYPE_DIR and s(fm, "type") not in AUTO | {"project"}:
+            if s(fm, "author") in ("", "unknown"):
+                warns.append(f"{i}: no proposer recorded (author)")
+            if s(fm, "created") >= STAMP_SINCE and not s(fm, "reviewed"):
+                warns.append(f"{i}: no review stamp; it went live without `brain review accept` by a human")
     if not a.fast:
         rows = con.execute("select id, project, type, title from pages").fetchall()
         for x in range(len(rows)):
@@ -894,8 +1003,8 @@ def t_result(a):
 
 
 def t_review(a):
-    if not (sys.stdin.isatty() or os.environ.get("BRAIN_HUMAN")):
-        sys.exit("approval is human-only: run this yourself in a terminal (or set BRAIN_HUMAN=1)")
+    if not is_human():
+        sys.exit(HUMAN_ONLY.format(what="task approval"))
     fm, body = tload(a.id)
     if eff(fm) != "needs-approval":
         sys.exit(f"task is {eff(fm)}, not waiting for approval")
@@ -997,7 +1106,9 @@ def main():
         (["--confidence"], {"default": "medium"}), (["--source"], {"action": "append"}),
         (["--inbox"], {"action": "store_true", "help": "force review even for auto types"}))
     add("review", cmd_review, (["action"], {"nargs": "?", "choices": ["accept", "reject"]}), (["name"], {"nargs": "?"}),
-        (["--all"], {"action": "store_true"}))
+        (["--all"], {"action": "store_true"}), (["--project"], {}), (["--author"], {}))
+    add("check", cmd_check, (["action"], {"help": "what you are about to do, e.g. 'add a github remote and push'"}),
+        (["--project"], {}), (["--cwd"], {}), (["-k"], {"type": int, "default": 8}))
     add("new-project", cmd_new_project, (["slug"], {}), (["--path"], {"action": "append"}),
         (["--remote"], {"action": "append"}), (["--summary"], {}))
     add("suggest-project", cmd_suggest_project, (["slug"], {}), (["--summary"], {"required": True}),
