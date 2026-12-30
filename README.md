@@ -167,13 +167,13 @@ BRAIN_AGENT=claude/opus brain task result T2026... --wait 120
 Put the repo on a **private** GitHub repo and give each machine or bot a **repo-scoped** credential. Full steps in [docs/multi-bot.md](docs/multi-bot.md), including copy-paste prompts for your bots. Short version:
 - Cloud bots clone the repo and run `python3 <clone>/bin/brain ...`.
 - Simplest safe pattern: **one bot is the single writer** and the others send it proposals. Add per-bot tokens later if you need to.
-- Tools that do not inject session context (Grok, for example) read the pointer in `~/.claude/CLAUDE.md` and run `brain context` themselves.
+- Tools without auto-injected context use the pointer in `~/.claude/CLAUDE.md` or Grok rules/hooks from `install.sh`; they may also run `brain context` at session start.
 
 ## Compatibility
 | Tool | Works how |
 |---|---|
 | Claude Code | Skill, global pointer and SessionStart hook (context injected automatically) |
-| Grok CLI | Reads the same skill and pointer; runs `brain context` itself (its hooks cannot inject context) |
+| Grok Build / Grok CLI | Skill, pointer, `~/.grok/rules/brain.md`, and `SessionStart` hooks (`install.sh` writes `~/.grok/hooks/brain.json`; matchers `new`/`load`). Optional `brain task dispatch` via registered `grok -p` runner. |
 | Anything with a shell (Codex, Gemini CLI, Aider, cloud bots) | Point it at `AGENTS.md`; it calls the CLI |
 | Chat UIs with no shell | Paste the output of `brain context` and `brain get`. An MCP wrapper is a good future addition |
 

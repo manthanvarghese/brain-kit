@@ -70,7 +70,7 @@ The two ways of delivering work:
              "approval_required": ["deploy", "delete", "spend", "publish"]},
   "agents": {
     "claude": {"capabilities": ["code", "review"], "accepts_from": ["*"]},
-    "grok":   {"capabilities": ["research", "review"], "accepts_from": ["claude", "human"],
+    "grok":   {"capabilities": ["research", "review", "coding"], "accepts_from": ["claude", "human"],
                "runner": ["grok", "-p"], "timeout": 300}
   }
 }

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Grok Build SessionStart hook: inject brain context as hook JSON systemMessage.
+# Grok matches SessionStart on "new" and "load", not Claude's startup/resume matchers.
+set -euo pipefail
+BRAIN="${BRAIN_CLI:-$HOME/.local/bin/brain}"
+export BRAIN_AGENT="${BRAIN_AGENT:-grok/build}"
+if [[ ! -x "$BRAIN" && -x "$HOME/brain/bin/brain" ]]; then
+  BRAIN="$HOME/brain/bin/brain"
+fi
+"$BRAIN" context --hook | python3 -c 'import json,sys; print(json.dumps({"systemMessage": sys.stdin.read()}))'

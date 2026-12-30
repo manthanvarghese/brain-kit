@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # brain-kit installer. Safe to re-run. Run it from inside your clone of this repo.
-#   ./install.sh              full setup (CLI, skill, global pointer, Claude Code hook)
-#   ./install.sh --no-hook    skip the Claude Code SessionStart hook
+#   ./install.sh              full setup (CLI, skill, pointers, Claude + Grok session hooks)
+#   ./install.sh --no-hook    skip Claude Code SessionStart hooks (Grok hooks still install)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,7 +24,7 @@ sqlite3.connect(":memory:").execute("create virtual table t using fts5(x)")
 PY
 
 echo "Installing brain from $HERE"
-chmod +x "$HERE/bin/brain" "$HERE/.githooks/pre-commit"
+chmod +x "$HERE/bin/brain" "$HERE/bin/brain-grok-session-hook" "$HERE/.githooks/pre-commit"
 
 # 1. CLI on PATH
 mkdir -p "$HOME/.local/bin"
@@ -83,6 +83,54 @@ else:
 PY
 else
   say "hook: skipped (--no-hook)"
+fi
+
+# 6. Grok Build SessionStart (matchers new/load; outputs JSON systemMessage)
+GROK_HOOK="$HERE/bin/brain-grok-session-hook"
+mkdir -p "$HOME/.grok/hooks" "$HOME/.grok/rules"
+python3 - "$HOME/.grok/hooks/brain.json" "$GROK_HOOK" <<'PY'
+import json, os, sys
+path, cmd = sys.argv[1], sys.argv[2]
+entry = {"type": "command", "command": cmd, "timeout": 15}
+data = {"hooks": {"SessionStart": [
+    {"matcher": "new", "hooks": [dict(entry)]},
+    {"matcher": "load", "hooks": [dict(entry)]},
+]}}
+with open(path, "w") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+print("  grok hook: SessionStart (new, load) ->", path)
+PY
+RULE="$HOME/.grok/rules/brain.md"
+if [ -f "$RULE" ] && grep -q "brain-kit" "$RULE"; then
+  say "grok rule: already in ~/.grok/rules/brain.md"
+else
+  cat >"$RULE" <<RULE
+<!-- brain-kit -->
+# brain (shared knowledge base)
+
+Knowledge lives in \`$HERE\` (read its \`AGENTS.md\`).
+
+If you do not see a \`# brain:\` block in context, run \`brain context\` (SessionStart should inject it via \`~/.grok/hooks/brain.json\`).
+
+When proposing pages, set \`BRAIN_AGENT=grok/<model>\`. End sessions with a \`handover\` proposal. Never run \`brain review accept\`.
+<!-- /brain-kit -->
+RULE
+  say "grok rule: ~/.grok/rules/brain.md"
+fi
+
+# 7. Default grok agent (brain task dispatch via grok -p)
+if command -v grok >/dev/null 2>&1; then
+  GROK_BIN="$(command -v grok)"
+  "$HERE/bin/brain" agent add grok \
+    --capability research,review,coding \
+    --accepts-from claude,human \
+    --runner "$GROK_BIN -p" \
+    --timeout 300 \
+    --description "Grok Build / Grok CLI (headless via grok -p)" >/dev/null
+  say "agent: grok registered (runner: $GROK_BIN -p)"
+else
+  say "agent: grok skipped (grok not on PATH; brain agent add grok --runner \"grok -p\" ...)"
 fi
 
 python3 "$HERE/bin/brain" reindex >/dev/null
