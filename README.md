@@ -66,6 +66,7 @@ It is safe to re-run, and nothing is deleted.
 - Appends a short pointer block to `~/.claude/CLAUDE.md` (marked `brain-kit`, so you can remove it).
 - Adds a Claude Code `SessionStart` hook to `~/.claude/settings.json`, after saving `settings.json.bak-brain`. Skip with `./install.sh --no-hook`.
 - Enables a git pre-commit check in this repo that blocks secrets and malformed pages.
+- Adds Grok and Muse task agents only when absent; rerunning the installer preserves their existing settings. New registrations create local brain commits and may sync when a remote is configured.
 
 ## How it works
 

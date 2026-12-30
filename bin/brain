@@ -2,8 +2,10 @@
 """brain: CLI over a git repo of markdown pages (the source of truth) plus a
 disposable SQLite FTS5 index. Python stdlib only. See AGENTS.md in the repo root."""
 import argparse, difflib, fcntl, hashlib, json, os, re, shlex, sqlite3, subprocess, sys, time
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 # The store is the folder that holds this script (works wherever you clone it); BRAIN_HOME overrides.
 ROOT = Path(os.environ.get("BRAIN_HOME") or Path(__file__).resolve().parent.parent).resolve()
@@ -28,7 +30,7 @@ SECRETS = [r"AKIA[0-9A-Z]{16}", r"sk-[A-Za-z0-9_\-]{20,}", r"gh[pousr]_[A-Za-z0-
            r"xai-[A-Za-z0-9]{20,}", r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
            r"(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*['\"]?[A-Za-z0-9_\-]{16,}"]
 FM_ORDER = ["id", "type", "title", "summary", "project", "tags", "status", "confidence",
-            "created", "updated", "review_by", "supersedes", "superseded_by", "sources",
+            "created", "updated", "created_at", "updated_at", "review_by", "supersedes", "superseded_by", "sources",
             "author", "links"]
 
 
@@ -47,7 +49,7 @@ def parse(text):
         mm = re.match(r"^([A-Za-z_]+):\s*(.*)$", line)
         if not mm:
             continue
-        key, v = mm.group(1), re.sub(r"\s+#.*$", "", mm.group(2)).strip()
+        key, v = mm.group(1), strip_comment(mm.group(2)).strip()
         if v.startswith("["):
             fm[key] = [unq(x.strip()) for x in v.strip("[]").split(",") if x.strip()]
         elif v == "":
@@ -57,6 +59,23 @@ def parse(text):
         else:
             fm[key] = unq(v)
     return fm, m.group(2)
+
+
+def strip_comment(value):
+    quote, escaped = None, False
+    for n, char in enumerate(value):
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\" and quote == '"':
+                escaped = True
+            elif char == quote:
+                quote = None
+        elif char in "\"'":
+            quote = char
+        elif char == "#" and n and value[n - 1].isspace():
+            return value[:n].rstrip()
+    return value
 
 
 def unq(v):
@@ -123,6 +142,8 @@ def connect():
     con = sqlite3.connect(DB)
     con.execute("create table if not exists pages(id text primary key, project, type, title, summary,"
                 " tags, status, confidence, updated, review_by, mtime real)")
+    if "updated_at" not in {r[1] for r in con.execute("pragma table_info(pages)")}:
+        con.execute("alter table pages add column updated_at text")
     con.execute("create virtual table if not exists fts using fts5(id unindexed, title, summary, tags, body,"
                 " tokenize='porter unicode61')")
     return con
@@ -131,22 +152,26 @@ def connect():
 def sync(con):
     seen, changed = set(), False
     known = dict(con.execute("select id, mtime from pages"))
+    fts_rows = dict(con.execute("select id, rowid from fts"))
     for p in page_files():
         i, mt = pid(p), p.stat().st_mtime
         seen.add(i)
-        if known.get(i) == mt:
+        if known.get(i) == mt and i in fts_rows:
             continue
         fm, body = parse(p.read_text(errors="replace"))
         tags = " ".join(fm.get("tags") or []) if isinstance(fm.get("tags"), list) else s(fm, "tags")
-        con.execute("insert or replace into pages values(?,?,?,?,?,?,?,?,?,?,?)",
+        con.execute("insert or replace into pages values(?,?,?,?,?,?,?,?,?,?,?,?)",
                     (i, proj_of(i), s(fm, "type"), s(fm, "title") or p.stem, s(fm, "summary"), tags,
-                     s(fm, "status") or "active", s(fm, "confidence"), s(fm, "updated"), s(fm, "review_by"), mt))
-        con.execute("delete from fts where id=?", (i,))
+                     s(fm, "status") or "active", s(fm, "confidence"), s(fm, "updated"), s(fm, "review_by"), mt,
+                     s(fm, "updated_at")))
+        if i in fts_rows:
+            con.execute("delete from fts where rowid=?", (fts_rows[i],))
         con.execute("insert into fts values(?,?,?,?,?)", (i, s(fm, "title") or p.stem, s(fm, "summary"), tags, body))
         changed = True
     for i in set(known) - seen:
         con.execute("delete from pages where id=?", (i,))
-        con.execute("delete from fts where id=?", (i,))
+        if i in fts_rows:
+            con.execute("delete from fts where rowid=?", (fts_rows[i],))
         changed = True
     con.commit()
     if changed or not (ROOT / "index.md").exists():
@@ -157,7 +182,7 @@ def write_indexes(con):
     today = date.today().isoformat()
     groups = {}
     for r in con.execute("select id, type, summary, updated, confidence, status, review_by, project"
-                         " from pages order by updated desc, id"):
+                         " from pages order by coalesce(updated_at, updated) desc, mtime desc, id"):
         groups.setdefault(r[7], {}).setdefault(r[1], []).append(r)
     for proj, types in groups.items():
         d = ROOT / ("global" if proj == "global" else f"projects/{proj}")
@@ -189,15 +214,33 @@ def git(*a, check=True):
     return subprocess.run(["git", "-C", str(ROOT)] + list(a), capture_output=True, text=True, check=check)
 
 
-def commit(msg):
-    agent = os.environ.get("BRAIN_AGENT", "unknown")
+@contextmanager
+def store_lock():
     with open(ROOT / ".brain" / "lock", "w") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
-        git("add", "-A")
-        if git("diff", "--cached", "--quiet", check=False).returncode == 0:
-            return
-        git("commit", "-q", "-m", msg, "-m", f"Agent: {agent}")
-    remote_sync(push=True)
+        yield
+
+
+def commit(msg, paths, locked=False, sync_remote=True):
+    """Commit only the files this operation changed, leaving unrelated staged files alone."""
+    agent = os.environ.get("BRAIN_AGENT", "unknown")
+    rel = [str(Path(p).resolve().relative_to(ROOT)) for p in paths]
+    if not rel:
+        return False
+    def write():
+        git("add", "-A", "--", *rel)
+        if git("diff", "--cached", "--quiet", "--", *rel, check=False).returncode == 0:
+            return False
+        git("commit", "-q", "--only", "-m", msg, "-m", f"Agent: {agent}", "--", *rel)
+        return True
+    if locked:
+        changed = write()
+    else:
+        with store_lock():
+            changed = write()
+    if changed and sync_remote:
+        remote_sync(push=True)
+    return changed
 
 
 def remote_sync(push=False, timeout=6):
@@ -215,7 +258,10 @@ def remote_sync(push=False, timeout=6):
         print("brain: could not sync with remote (working offline)", file=sys.stderr)
         return
     if push:
-        run("push", "-q")
+        pushed = run("push", "-q")
+        if pushed is None or pushed.returncode != 0:
+            detail = (pushed.stderr or pushed.stdout).strip() if pushed else "timed out"
+            print(f"brain: local commit saved, but push failed: {detail or 'unknown error'}", file=sys.stderr)
 
 
 # ---------- routing ----------
@@ -223,20 +269,29 @@ def registry():
     return json.loads(REG.read_text()) if REG.exists() else {}
 
 
+def remote_key(value):
+    value = value.strip()
+    if "://" in value:
+        value = urlparse(value).path
+    elif re.match(r"^[^/]+@[^:]+:", value):
+        value = value.split(":", 1)[1]
+    return re.sub(r"\.git$", "", value.strip("/"), flags=re.I).lower()
+
+
 def route(cwd):
     reg, cwd = registry(), str(Path(cwd).resolve())
-    remotes = ""
+    remotes = set()
     r = subprocess.run(["git", "-C", cwd, "remote", "-v"], capture_output=True, text=True)
     if r.returncode == 0:
-        remotes = r.stdout
-    best = None
+        remotes = {remote_key(line.split()[1]) for line in r.stdout.splitlines() if len(line.split()) >= 2}
+    best, best_length = None, -1
     for slug, e in reg.items():
-        if any(x and x in remotes for x in e.get("remotes", [])):
+        if any(remote_key(x) in remotes for x in e.get("remotes", []) if x):
             return slug
         for p in e.get("paths", []):
             p = str(Path(p).expanduser().resolve())
-            if cwd == p or cwd.startswith(p + "/"):
-                best = slug
+            if (cwd == p or cwd.startswith(p + "/")) and len(p) > best_length:
+                best, best_length = slug, len(p)
     return best
 
 
@@ -285,13 +340,13 @@ def cmd_context(a):
             if m:
                 out.append("Start here: " + m.group(1).strip())
         h = con.execute("select id, updated, summary from pages where project=? and type='handover'"
-                        " order by updated desc, id desc limit 1", (slug,)).fetchone()
+                        " order by coalesce(updated_at, updated) desc, mtime desc, id desc limit 1", (slug,)).fetchone()
         if h:
             fm, body = parse(path_of(h[0]).read_text())
             out += ["", f"## Last handover [[{h[0]}]] ({h[1]})", tldr(body) or h[2]]
         rows = con.execute("select id, type, updated, summary, review_by, status from pages where project=?"
                            " and type not in ('project','handover') and status!='superseded'"
-                           " order by updated desc", (slug,)).fetchall()
+                           " order by coalesce(updated_at, updated) desc, mtime desc", (slug,)).fetchall()
         today = date.today().isoformat()
         lines = [f"- [[{r[0]}]] {r[1]} {r[2]}{' !' if r[4] and r[4] < today else ''} - {r[3]}" for r in rows]
         out += ["", f"## Pages ({len(rows)}, newest first; `!` = needs review)"] + trim_lines(lines, budget // 2)
@@ -299,7 +354,7 @@ def cmd_context(a):
         out.append(f"# brain: no project registered for `{cwd}`. If this is a project, run "
                    "`brain new-project <slug> --path <dir>`. Global knowledge below.")
     prefs = con.execute("select id, title, summary from pages where project='global' and type='preference'"
-                        " order by updated desc limit 8").fetchall()
+                        " order by coalesce(updated_at, updated) desc, mtime desc limit 8").fetchall()
     if prefs:
         out += ["", "## Preferences (global)"] + [f"- {r[1]}: {r[2]}" for r in prefs]
     mine = [1 for fm, _ in all_tasks() if eff(fm) == "open" and (s(fm, "to") == me() or (
@@ -386,7 +441,7 @@ def cmd_list(a):
     if a.stale:
         sql += " and review_by!='' and review_by<?"
         args.append(today)
-    for r in con.execute(sql + " order by updated desc", args):
+    for r in con.execute(sql + " order by coalesce(updated_at, updated) desc, mtime desc", args):
         print(f"{r[0]} | {r[1]} | {r[2]} | {r[3]}")
 
 
@@ -422,10 +477,12 @@ def cmd_propose(a):
         slug = f"{date.today().isoformat()}-{slug}"
     dups = [r for r in con.execute("select id, title from pages where project=? and type=?", (project, a.type))
             if difflib.SequenceMatcher(None, r[1].lower(), a.title.lower()).ratio() > 0.75]
-    today = date.today()
+    now = utcnow()
+    today = now.date()
     fm = {"id": "", "type": a.type, "title": a.title, "summary": a.summary, "project": project,
           "tags": [t for t in (a.tags or "").split(",") if t], "status": "active", "confidence": a.confidence,
-          "created": today.isoformat(), "updated": today.isoformat()}
+          "created": today.isoformat(), "updated": today.isoformat(),
+          "created_at": iso(now), "updated_at": iso(now)}
     if a.type in REVIEW_DAYS:
         fm["review_by"] = (today + timedelta(days=REVIEW_DAYS[a.type])).isoformat()
     fm.update({"supersedes": [], "superseded_by": None, "sources": [x for x in (a.source or [])],
@@ -441,7 +498,7 @@ def cmd_propose(a):
     fm["id"] = pid(dest) if direct else f"{project}/{TYPE_DIR[a.type]}/{slug}"
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(dump(fm, body))
-    commit(f"{'add' if direct else 'propose'} {a.type}: {a.title}")
+    commit(f"{'add' if direct else 'propose'} {a.type}: {a.title}", [dest])
     print(f"{'written' if direct else 'queued for review in inbox/' + dest.name}: {fm['id']}")
     for d in dups:
         print(f"possible duplicate: {d[0]} ({d[1]}). Consider editing it instead of adding a new page.")
@@ -510,11 +567,12 @@ def cmd_review(a):
         if not is_human() and not (a.action == "reject" and own):
             sys.exit(HUMAN_ONLY.format(what=f"review {a.action}"))
         sel = [(p, fm, body)]
-    done = []
+    done, changed_paths = [], []
     for p, fm, body in sel:
         done.append(p.name)
         if a.action == "reject":
             p.unlink()
+            changed_paths.append(p)
             print(f"rejected {p.name}")
             continue
         if s(fm, "type") == "project-suggestion":
@@ -522,6 +580,7 @@ def cmd_review(a):
                                     summary=s(fm, "summary"))
             cmd_new_project(ns)
             p.unlink()
+            changed_paths.append(p)
             continue
         dest = dest_of(s(fm, "project"), s(fm, "type"), p.stem.split("--")[-1])
         if dest.exists():
@@ -529,11 +588,13 @@ def cmd_review(a):
             continue
         fm["id"] = pid(dest)
         fm["reviewed"], fm["reviewed_by"] = date.today().isoformat(), "human"
+        fm["updated_at"] = iso(utcnow())
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(dump(fm, body))
         p.unlink()
+        changed_paths.extend((dest, p))
         print(f"accepted -> {fm['id']} (proposed by {s(fm, 'author') or 'unknown'})")
-    commit(f"review: {a.action} {', '.join(done)}")
+    commit(f"review: {a.action} {', '.join(done)}", changed_paths)
 
 
 def cmd_check(a):
@@ -580,7 +641,7 @@ def cmd_suggest_project(a):
     fm = {"id": f"suggestion/{slug}", "type": "project-suggestion", "title": slug, "summary": a.summary,
           "remotes": a.remote or [], "paths": [], "author": os.environ.get("BRAIN_AGENT", "unknown")}
     dest.write_text(dump(fm, f"## Why a separate project\n{a.reason}\n"))
-    commit(f"suggest project: {slug}")
+    commit(f"suggest project: {slug}", [dest])
     print(f"suggested project '{slug}'; waiting for the user to accept via `brain review accept {dest.name}`")
 
 
@@ -591,15 +652,17 @@ def cmd_new_project(a):
     for sub in TYPE_DIR.values():
         if sub:
             (d / sub).mkdir(parents=True, exist_ok=True)
-    today = date.today().isoformat()
+    now = utcnow()
+    today = now.date().isoformat()
     fm = {"id": f"{a.slug}/project", "type": "project", "title": a.slug,
           "summary": a.summary or f"{a.slug}: add a one-line description", "project": a.slug,
-          "status": "active", "created": today, "updated": today, "author": os.environ.get("BRAIN_AGENT", "unknown")}
+          "status": "active", "created": today, "updated": today,
+          "created_at": iso(now), "updated_at": iso(now), "author": os.environ.get("BRAIN_AGENT", "unknown")}
     (d / "project.md").write_text(dump(fm, "# " + a.slug + "\n\n## Start here\nNothing yet.\n"))
     reg = registry()
     reg[a.slug] = {"remotes": a.remote or [], "paths": a.path or []}
     REG.write_text(json.dumps(reg, indent=2) + "\n")
-    commit(f"new project: {a.slug}")
+    commit(f"new project: {a.slug}", [d / "project.md", REG])
     print(f"created projects/{a.slug}; registered {reg[a.slug]}")
 
 
@@ -620,7 +683,7 @@ def cmd_import_wiki(a):
             m = re.search(r"\[\[([^\]|]+)\]\][:\s\-–—]*(.*)", l)
             if m and m.group(2).strip():
                 summaries[m.group(1).strip()] = m.group(2).strip()
-    n = 0
+    n, written = 0, []
     for p in sorted(src.rglob("*.md")):
         if p.name in ("index.md", "log.md") or "/qa/" in str(p):
             continue
@@ -648,14 +711,15 @@ def cmd_import_wiki(a):
         new["id"] = f"{slug}/{TYPE_DIR[typ]}/{p.stem}"
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(dump(new, body))
+        written.append(dest)
         n += 1
-    commit(f"import wiki {src.name} -> {slug} ({n} pages)")
+    commit(f"import wiki {src.name} -> {slug} ({n} pages)", written)
     print(f"imported {n} pages into projects/{slug} (originals untouched)")
 
 
 def cmd_import_memory(a):
     base = Path.home() / ".claude" / "projects"
-    n = 0
+    n, written = 0, []
     for p in sorted(base.glob("*/memory/*.md")):
         if p.name == "MEMORY.md":
             continue
@@ -663,14 +727,28 @@ def cmd_import_memory(a):
         meta = s(fm, "type") or "project"
         typ = {"user": "preference", "feedback": "preference", "reference": "entity"}.get(meta, "learning")
         title = s(fm, "name") or p.stem
-        dest = INBOX / f"global--{typ}--{slugify(title)}.md"
-        new = {"id": f"global/{TYPE_DIR[typ]}/{slugify(title)}", "type": typ, "title": title,
+        slug = slugify(title)
+        source = f"claude-memory:{p}"
+        dest = INBOX / f"global--{typ}--{slug}.md"
+        if dest.exists():
+            existing, _ = parse(dest.read_text())
+            if source in (existing.get("sources") or []):
+                continue
+            slug += "-" + hashlib.sha256(str(p).encode()).hexdigest()[:10]
+            dest = INBOX / f"global--{typ}--{slug}.md"
+            if dest.exists():
+                existing, _ = parse(dest.read_text())
+                if source in (existing.get("sources") or []):
+                    continue
+                sys.exit(f"import conflict: {dest.name} already exists")
+        new = {"id": f"global/{TYPE_DIR[typ]}/{slug}", "type": typ, "title": title,
                "summary": s(fm, "description")[:190] or title, "project": "global", "tags": [], "status": "draft",
                "confidence": "medium", "created": date.today().isoformat(), "updated": date.today().isoformat(),
-               "sources": [f"claude-memory:{p}"], "author": "import-memory"}
+               "sources": [source], "author": "import-memory"}
         dest.write_text(dump(new, body))
+        written.append(dest)
         n += 1
-    commit("import claude memory to inbox")
+    commit("import claude memory to inbox", written)
     print(f"queued {n} claude memory file(s) in inbox/ (review them)")
 
 
@@ -798,26 +876,25 @@ def all_tasks():
     return out
 
 
-def tcommit(msg, strict=False):
-    """Commit a task change. strict: succeed only if the push lands (used for claims)."""
-    agent = os.environ.get("BRAIN_AGENT", "unknown")
-    with open(ROOT / ".brain" / "lock", "w") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
-        git("add", "-A")
-        if git("diff", "--cached", "--quiet", check=False).returncode == 0:
-            return True
-        git("commit", "-q", "-m", msg, "-m", f"Agent: {agent}")
+def tcommit(msg, path, strict=False, locked=False):
+    """Commit one task; strict claims need a confirmed remote push when a remote exists."""
+    if not commit(msg, [path], locked=locked, sync_remote=False):
+        return False
     if not strict:
         remote_sync(push=True)
         return True
     if not git("remote", check=False).stdout.strip() or os.environ.get("BRAIN_NO_SYNC"):
         return True
-    pr = subprocess.run(["git", "-C", str(ROOT), "push", "-q"], capture_output=True, text=True,
-                        env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
-    if pr.returncode == 0:
+    try:
+        pr = subprocess.run(["git", "-C", str(ROOT), "push", "-q"], capture_output=True, text=True,
+                            timeout=6, env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+    except subprocess.TimeoutExpired:
+        pr = None
+    if pr is not None and pr.returncode == 0:
         return True
-    git("reset", "--keep", "HEAD~1", check=False)
-    remote_sync()
+    detail = (pr.stderr or pr.stdout).strip() if pr else "timed out"
+    print(f"brain: claim committed locally but not confirmed remotely: {detail or 'unknown error'}; "
+          "local commit preserved for reconciliation", file=sys.stderr)
     return False
 
 
@@ -847,7 +924,7 @@ def cmd_agent(a):
     d["agents"] = ag
     d.setdefault("policy", {})
     AGENTS.write_text(json.dumps(d, indent=2) + "\n")
-    commit(f"agent {a.action}: {a.name}")
+    commit(f"agent {a.action}: {a.name}", [AGENTS])
     print(f"{a.action}: {a.name}")
 
 
@@ -898,7 +975,7 @@ def t_create(a):
           "created": iso(now), "expires": iso(now + timedelta(hours=a.ttl_hours or pol["default_ttl_hours"])),
           "claimed_by": "", "approved_by": ""}
     tsave(fm, f"## Request\n{body.strip()}\n")
-    tcommit(f"task {tid}: {frm}->{to} {a.capability}: {a.title}")
+    tcommit(f"task {tid}: {frm}->{to} {a.capability}: {a.title}", tpath(tid))
     print(tid + ("  (waiting for human approval: brain task approve " + tid + ")" if fm["status"] == "needs-approval" else ""))
 
 
@@ -939,19 +1016,22 @@ BANNER = ("TASK {id} from agent '{frm}' (depth {depth}). Capability: {cap}.\n"
 
 def do_claim(i, quiet=False):
     remote_sync()
-    fm, body = tload(i)
-    pol, ag = load_agents()
-    m = me()
-    if eff(fm) != "open":
-        sys.exit(f"cannot claim {i}: status is {eff(fm)}")
-    if s(fm, "to") not in (m, "any") or (s(fm, "to") == "any" and s(fm, "capability") not in ag.get(m, {}).get("capabilities", [])):
-        sys.exit(f"{i} is not addressed to '{m}'")
-    if s(fm, "from") == m:
-        sys.exit("an agent cannot claim its own task")
-    fm["status"], fm["claimed_by"], fm["claimed_at"] = "claimed", m, iso(utcnow())
-    tsave(fm, body)
-    if not tcommit(f"claim {i}: {m}", strict=True):
-        sys.exit(f"lost the race: {i} was claimed by someone else first")
+    with store_lock():
+        fm, body = tload(i)
+        pol, ag = load_agents()
+        m = me()
+        if m not in ag:
+            sys.exit(f"claiming agent '{m}' is not registered")
+        if eff(fm) != "open":
+            sys.exit(f"cannot claim {i}: status is {eff(fm)}")
+        if s(fm, "to") not in (m, "any") or (s(fm, "to") == "any" and s(fm, "capability") not in ag[m].get("capabilities", [])):
+            sys.exit(f"{i} is not addressed to '{m}'")
+        if s(fm, "from") == m:
+            sys.exit("an agent cannot claim its own task")
+        fm["status"], fm["claimed_by"], fm["claimed_at"] = "claimed", m, iso(utcnow())
+        tsave(fm, body)
+        if not tcommit(f"claim {i}: {m}", tpath(i), strict=True, locked=True):
+            sys.exit(f"claim {i} was not confirmed remotely; inspect the local task before retrying")
     return fm, body
 
 
@@ -961,12 +1041,6 @@ def t_claim(a):
 
 
 def t_done(a):
-    fm, body = tload(a.id)
-    m = me()
-    if s(fm, "claimed_by") != m:
-        sys.exit(f"only the claiming agent ('{s(fm, 'claimed_by')}') can finish this task")
-    if eff(fm) != "claimed":
-        sys.exit(f"task is {eff(fm)}, not claimed")
     res = sys.stdin.read() if not sys.stdin.isatty() else ""
     pol, _ = load_agents()
     if len(res) > pol["max_body_chars"]:
@@ -976,9 +1050,16 @@ def t_done(a):
     status = a.status or "done"
     if status not in ("done", "failed", "rejected"):
         sys.exit("--status must be done, failed or rejected")
-    fm["status"], fm["finished"] = status, iso(utcnow())
-    tsave(fm, body.rstrip() + f"\n\n## Result ({status}, by {m})\n{res.strip()}\n")
-    tcommit(f"task {a.id}: {status}")
+    with store_lock():
+        fm, body = tload(a.id)
+        m = me()
+        if s(fm, "claimed_by") != m:
+            sys.exit(f"only the claiming agent ('{s(fm, 'claimed_by')}') can finish this task")
+        if eff(fm) != "claimed":
+            sys.exit(f"task is {eff(fm)}, not claimed")
+        fm["status"], fm["finished"] = status, iso(utcnow())
+        tsave(fm, body.rstrip() + f"\n\n## Result ({status}, by {m})\n{res.strip()}\n")
+        tcommit(f"task {a.id}: {status}", tpath(a.id), locked=True)
     print(f"{a.id}: {status}")
 
 
@@ -1005,25 +1086,27 @@ def t_result(a):
 def t_review(a):
     if not is_human():
         sys.exit(HUMAN_ONLY.format(what="task approval"))
-    fm, body = tload(a.id)
-    if eff(fm) != "needs-approval":
-        sys.exit(f"task is {eff(fm)}, not waiting for approval")
-    fm["status"] = "open" if a.action == "approve" else "rejected"
-    fm["approved_by"] = "human"
-    tsave(fm, body)
-    tcommit(f"task {a.id}: {fm['status']} by human")
+    with store_lock():
+        fm, body = tload(a.id)
+        if eff(fm) != "needs-approval":
+            sys.exit(f"task is {eff(fm)}, not waiting for approval")
+        fm["status"] = "open" if a.action == "approve" else "rejected"
+        fm["approved_by"] = "human"
+        tsave(fm, body)
+        tcommit(f"task {a.id}: {fm['status']} by human", tpath(a.id), locked=True)
     print(f"{a.id}: {fm['status']}")
 
 
 def t_cancel(a):
-    fm, body = tload(a.id)
-    if s(fm, "from") != me():
-        sys.exit("only the requester can cancel")
-    if eff(fm) not in ("open", "needs-approval"):
-        sys.exit(f"task is {eff(fm)}")
-    fm["status"] = "cancelled"
-    tsave(fm, body)
-    tcommit(f"task {a.id}: cancelled")
+    with store_lock():
+        fm, body = tload(a.id)
+        if s(fm, "from") != me():
+            sys.exit("only the requester can cancel")
+        if eff(fm) not in ("open", "needs-approval"):
+            sys.exit(f"task is {eff(fm)}")
+        fm["status"] = "cancelled"
+        tsave(fm, body)
+        tcommit(f"task {a.id}: cancelled", tpath(a.id), locked=True)
     print(f"{a.id}: cancelled")
 
 
@@ -1052,11 +1135,17 @@ def t_dispatch(a, target=None):
         out = out[:pol["max_body_chars"]]
         if hits := check_secrets(out):
             ok, out = False, f"result withheld: looks like a secret (matches a known secret pattern)"
-        fm, body = tload(a.id)
-        fm["status"], fm["finished"] = ("done" if ok else "failed"), iso(utcnow())
-        tsave(fm, body.rstrip() + f"\n\n## Result ({fm['status']}, by {target} runner)\n{out.strip()}\n")
-        tcommit(f"task {a.id}: {fm['status']} (runner)")
-        print(f"{a.id}: {fm['status']}")
+        with store_lock():
+            fm, body = tload(a.id)
+            if eff(fm) in TERMINAL:
+                print(f"{a.id}: {eff(fm)} (worker recorded result)")
+                return
+            if eff(fm) != "claimed" or s(fm, "claimed_by") != target:
+                sys.exit(f"task {a.id} changed while runner was active; status is {eff(fm)}")
+            fm["status"], fm["finished"] = ("done" if ok else "failed"), iso(utcnow())
+            tsave(fm, body.rstrip() + f"\n\n## Result ({fm['status']}, by {target} runner)\n{out.strip()}\n")
+            tcommit(f"task {a.id}: {fm['status']} (runner)", tpath(a.id), locked=True)
+            print(f"{a.id}: {fm['status']}")
     finally:
         if old is None:
             os.environ.pop("BRAIN_AGENT", None)

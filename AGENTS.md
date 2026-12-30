@@ -10,7 +10,7 @@ This repo is the single source of truth for project knowledge, decisions, learni
 - `index.md` files are generated, gitignored and rebuilt by any command: never edit or commit them.
 
 ## Page format
-YAML frontmatter (`id, type, title, summary, project, tags, status, confidence, created, updated, review_by, sources, author`) then markdown. `summary` is one line under 200 characters. Optional `## TL;DR` section. Link pages with `[[name]]` (same project) or `[[project/name]]`.
+YAML frontmatter (`id, type, title, summary, project, tags, status, confidence, created, updated, review_by, sources, author`) then markdown. New pages also record optional `created_at` and `updated_at` UTC timestamps for ordering; existing date-only pages remain valid. `summary` is one line under 200 characters. Optional `## TL;DR` section. Link pages with `[[name]]` (same project) or `[[project/name]]`.
 Types: decision, spec, learning, preference, concept, entity, source, analysis, handover, project.
 
 ## How to work

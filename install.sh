@@ -16,6 +16,14 @@ done
 
 say() { printf '  %s\n' "$*"; }
 need() { command -v "$1" >/dev/null 2>&1 || { echo "missing required tool: $1" >&2; exit 1; }; }
+has_agent() {
+  python3 - "$HERE/.brain/agents.json" "$1" <<'PY'
+import json, os, sys
+path, name = sys.argv[1:]
+data = json.load(open(path)) if os.path.exists(path) else {}
+sys.exit(0 if name in data.get("agents", {}) else 1)
+PY
+}
 need git; need python3
 python3 - <<'PY' || { echo "need Python 3.9+ with SQLite FTS5" >&2; exit 1; }
 import sys, sqlite3
@@ -120,7 +128,9 @@ RULE
 fi
 
 # 7. Default grok agent (brain task dispatch via grok -p)
-if command -v grok >/dev/null 2>&1; then
+if has_agent grok; then
+  say "agent: grok already registered (preserving its settings)"
+elif command -v grok >/dev/null 2>&1; then
   GROK_BIN="$(command -v grok)"
   "$HERE/bin/brain" agent add grok \
     --capability research,review,coding \
@@ -134,11 +144,15 @@ else
 fi
 
 # 8. Meta Muse (cloud; GitHub read + Rickytx relay — see docs/muse.md)
-"$HERE/bin/brain" agent add muse \
-  --capability research,review \
-  --accepts-from human,grok,claude \
-  --description "Meta Muse; reads brain via GitHub connector; proposals via Rickytx relay" >/dev/null
-say "agent: muse registered (see docs/muse.md)"
+if has_agent muse; then
+  say "agent: muse already registered (preserving its settings)"
+else
+  "$HERE/bin/brain" agent add muse \
+    --capability research,review \
+    --accepts-from human,grok,claude \
+    --description "Meta Muse; reads brain via GitHub connector; proposals via Rickytx relay" >/dev/null
+  say "agent: muse registered (see docs/muse.md)"
+fi
 
 python3 "$HERE/bin/brain" reindex >/dev/null
 cat <<DONE
