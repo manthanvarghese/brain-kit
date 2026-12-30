@@ -124,7 +124,7 @@ if command -v grok >/dev/null 2>&1; then
   GROK_BIN="$(command -v grok)"
   "$HERE/bin/brain" agent add grok \
     --capability research,review,coding \
-    --accepts-from claude,human \
+    --accepts-from claude,human,muse \
     --runner "$GROK_BIN -p" \
     --timeout 300 \
     --description "Grok Build / Grok CLI (headless via grok -p)" >/dev/null
@@ -132,6 +132,13 @@ if command -v grok >/dev/null 2>&1; then
 else
   say "agent: grok skipped (grok not on PATH; brain agent add grok --runner \"grok -p\" ...)"
 fi
+
+# 8. Meta Muse (cloud; GitHub read + Rickytx relay — see docs/muse.md)
+"$HERE/bin/brain" agent add muse \
+  --capability research,review \
+  --accepts-from human,grok,claude \
+  --description "Meta Muse; reads brain via GitHub connector; proposals via Rickytx relay" >/dev/null
+say "agent: muse registered (see docs/muse.md)"
 
 python3 "$HERE/bin/brain" reindex >/dev/null
 cat <<DONE

@@ -70,8 +70,10 @@ The two ways of delivering work:
              "approval_required": ["deploy", "delete", "spend", "publish"]},
   "agents": {
     "claude": {"capabilities": ["code", "review"], "accepts_from": ["*"]},
-    "grok":   {"capabilities": ["research", "review", "coding"], "accepts_from": ["claude", "human"],
-               "runner": ["grok", "-p"], "timeout": 300}
+    "grok":   {"capabilities": ["research", "review", "coding"], "accepts_from": ["claude", "human", "muse"],
+               "runner": ["grok", "-p"], "timeout": 300},
+    "muse":   {"capabilities": ["research", "review"], "accepts_from": ["human", "grok", "claude"],
+               "runner": null, "description": "Meta Muse via GitHub read; see docs/muse.md"}
   }
 }
 ```

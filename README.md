@@ -174,6 +174,7 @@ Put the repo on a **private** GitHub repo and give each machine or bot a **repo-
 |---|---|
 | Claude Code | Skill, global pointer and SessionStart hook (context injected automatically) |
 | Grok Build / Grok CLI | Skill, pointer, `~/.grok/rules/brain.md`, and `SessionStart` hooks (`install.sh` writes `~/.grok/hooks/brain.json`; matchers `new`/`load`). Optional `brain task dispatch` via registered `grok -p` runner. |
+| Meta Muse | GitHub connector on your private `brain` repo (read); write via Rickytx relay. Registered as `muse` in `agents.json`. [docs/muse.md](docs/muse.md) |
 | Anything with a shell (Codex, Gemini CLI, Aider, cloud bots) | Point it at `AGENTS.md`; it calls the CLI |
 | Chat UIs with no shell | Paste the output of `brain context` and `brain get`. An MCP wrapper is a good future addition |
 
