@@ -3,7 +3,7 @@
 This repo is the single source of truth for project knowledge, decisions, learnings and preferences. Any tool (Claude, Grok, Codex, Gemini, others) reads and writes it through the `brain` CLI (`python3 <this repo>/bin/brain`; `install.sh` also puts it on your PATH as `brain`). Everything is plain markdown, so you can also read files directly.
 
 ## Layout
-- `global/{preferences,learnings,entities}`: cross-project knowledge.
+- `global/{preferences,learnings,entities,specs}`: cross-project knowledge, tools and playbooks.
 - `projects/<slug>/{decisions,specs,learnings,concepts,entities,sources,analyses,handovers}` plus `project.md`.
 - `inbox/`: proposals waiting for human review.
 - `.brain/registry.json`: maps repo remotes and folder paths to project slugs.
@@ -23,6 +23,7 @@ Types: decision, spec, learning, preference, concept, entity, source, analysis, 
 7. Before any outward-facing or hard-to-reverse action (create a remote, push, publish, deploy, delete, make something public, spend money): run `brain check "<action>"` from the project folder. It prints the brain's decisions, specs and preferences plus the repo's own rule files (`CLAUDE.md`, `AGENTS.md`, `*decision*`) that mention it. Obey them. If anything conflicts or is unclear, stop and ask the human. Nothing found is not permission.
 
 ## Runbooks and routing
+- A tool or capability is an `entity` page tagged `toolbox`: use case, access, inputs and outputs, limits, verification, owner and last verified. A reusable workflow is a `spec` page tagged `playbook`: trigger, prerequisites, steps, linked tools, verification, recovery, owner and state. Find them with `brain search "<task> toolbox playbook"` and open the matching page. See `docs/toolbox-and-playbooks.md`.
 - A repeatable workflow (for example a scheduled sync) is a `spec` page tagged `runbook`, with steps, owner, schedule and current state. Find them with `brain search "runbook" --type spec`. Run it, then propose a handover with the new state.
 - Projects are found by the repo's git remote or folder path in `.brain/registry.json`. Bots on other machines should pass `--project <slug>`.
 - Bulky data stays where it lives (a folder, or its own repo). The brain holds the summary, the runbook and the path.

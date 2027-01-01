@@ -39,7 +39,7 @@ brain-kit gives you **one git repo of plain markdown** that every tool reads fro
 | "Where did we decide that?" | `brain search`, plus git history shows who wrote what and when |
 | Copying a wiki skill into every repo | One global skill and one session hook; repos stay clean |
 | Agents inventing new projects | `brain suggest-project`: they ask, you approve |
-| Repeated workflows live in someone's head | **Runbooks**: a workflow is a page with steps, owner, schedule and current state |
+| Agents need to choose tools and repeat work consistently | **Toolbox and playbooks**: searchable tool entries and workflows, with a short pointer at session start |
 
 ## Quickstart (5 minutes)
 
@@ -74,7 +74,7 @@ It is safe to re-run, and nothing is deleted.
 ```
 brain/
   AGENTS.md          the contract every LLM reads (CLAUDE.md is a symlink to it)
-  global/            preferences, learnings, entities that apply to all projects
+  global/            cross-project preferences, learnings, entities and specs
   projects/<slug>/   decisions/ specs/ learnings/ concepts/ entities/ sources/ analyses/ handovers/
   inbox/             proposals waiting for your review
   skills/brain/      the skill your LLM tool loads
@@ -118,7 +118,10 @@ demo app
 ## Preferences (global)
 Inbox: 2 item(s) waiting for the human's review (proposed by claude/opus x2). Agents never accept them; tell the human.
 ```
-Then it runs `brain search` and `brain get` when it needs detail.
+Then it runs `brain search` and `brain get` when it needs detail. The context includes a pointer to the toolbox and playbooks rather than loading their full instructions.
+
+### Toolbox and playbooks
+Tools are `entity` pages tagged `toolbox`: when to use them, how to access them, inputs and outputs, limits, verification and owner. Reusable workflows are `spec` pages tagged `playbook`; scheduled operational workflows remain `runbook` specs. Agents search for the task, open the relevant pages, check tool availability, and verify the result. New entities and specs go through human review. See [the toolbox and playbook guide](docs/toolbox-and-playbooks.md) for the page fields and maintenance workflow.
 
 ### The write path (the part that keeps memory clean)
 ```

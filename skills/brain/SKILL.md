@@ -13,6 +13,9 @@ Run `brain context` if no `# brain:` block is already in your context. If it say
 ## Query
 `brain search "words"` (add `--all` for other projects) -> `brain get ID` (summary) -> `brain get ID --full` only when needed. Cite pages as `[[id]]`. If the brain lacks the answer, say so. Do not guess.
 
+## Toolbox and playbooks
+For a task that may have a known tool or reusable workflow, search `brain search "<task> toolbox playbook"`, then open the relevant `entity` or `spec` page. Verify that the listed tool is available in this session. Toolbox entries describe capabilities; playbooks describe steps. Project runbooks are `spec` pages tagged `runbook`. See `docs/toolbox-and-playbooks.md` in the brain repo.
+
 ## Remember / capture
 When a decision is made, something is learned the hard way, or the user states a preference, run:
 `printf '<body>' | BRAIN_AGENT=<tool>/<model> brain propose --type <decision|learning|preference|spec|concept|entity> --title "..." --summary "one line" [--tags a,b] [--source <ref>]`

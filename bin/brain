@@ -374,6 +374,7 @@ def cmd_context(a):
     out.insert(1, "Rules: before any outward-facing or hard-to-reverse action (add a remote, push, publish, deploy, "
                "delete, make public, spend) run `brain check \"<action>\"` and obey it; on conflict stop and ask the "
                "human. Check a repo's state before stating facts about it. Never accept inbox items: only the human does.")
+    out.insert(2, "Toolbox and playbooks: `brain search \"<task> toolbox playbook\"` then `brain get ID --full`.")
     print("\n".join(out)[:budget])
 
 
